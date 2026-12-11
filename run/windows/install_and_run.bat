@@ -51,7 +51,7 @@ echo.
 
 :: Verifica se a Virtual Environment (VENV) ja existe
 if not exist "venv\Scripts\activate.bat" (
-    echo [1/3] Criando a maquina virtual python ^(venv^)...
+    echo [1/4] Criando a maquina virtual python ^(venv^)...
     python -m venv venv
     if %errorlevel% neq 0 (
         color 0C
@@ -61,15 +61,15 @@ if not exist "venv\Scripts\activate.bat" (
     )
     echo [OK] Venv criada.
 ) else (
-    echo [1/3] Virtual environment ja existe, pulando criacao...
+    echo [1/4] Virtual environment ja existe, pulando criacao...
 )
 
 echo.
-echo [2/3] Ativando a Virtual Environment...
+echo [2/4] Ativando a Virtual Environment...
 call venv\Scripts\activate.bat
 
 echo.
-echo [3/3] Checando dependencias do sistema ^(requirements.txt^)...
+echo [3/4] Checando dependencias do sistema ^(requirements.txt^)...
 python -m pip install --upgrade pip >nul 2>&1
 pip install -r requirements.txt
 if %errorlevel% neq 0 (
@@ -79,6 +79,22 @@ if %errorlevel% neq 0 (
     exit /b
 )
 echo [OK] Todas as dependencias instaladas.
+echo.
+
+echo [4/4] Checando inicializacao automatica ^(Agendador de Tarefas^)...
+schtasks /query /tn "BagreBot" >nul 2>&1
+if %errorlevel% equ 0 (
+    echo [OK] Tarefa agendada "BagreBot" ja existe, pulando criacao...
+) else (
+    if exist "%~dp0criar_tarefa.bat" (
+        call "%~dp0criar_tarefa.bat"
+        cd /d "%~dp0..\.."
+        color 0B
+        title Bagre Bot Installer ^& Runner
+    ) else (
+        echo [AVISO] Arquivo "criar_tarefa.bat" nao encontrado, pulando configuracao de autoinicio.
+    )
+)
 echo.
 
 echo ==============================================
