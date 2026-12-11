@@ -12,23 +12,28 @@ import time
 import tempfile
 import threading
 import io
-import itertools
+import glob
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
-from queue import PriorityQueue
 import asyncio
+import httpx
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import BadRequest
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, CallbackQueryHandler
+from src.queue_store import PersistentDownloadQueue, QueueItem
 
-# Fila de downloads assíncrona para gerenciar prioridades
-download_queue = None
+# Fila de downloads persistente (SQLite) com prioridade e round-robin
+download_queue: PersistentDownloadQueue | None = None
 
-def get_queue():
+def get_queue() -> PersistentDownloadQueue:
+    """Retorna a instância singleton da fila persistente de downloads."""
     global download_queue
     if download_queue is None:
-        download_queue = asyncio.PriorityQueue(maxsize=200)
+        download_queue = PersistentDownloadQueue()
     return download_queue
 
-queue_counter = itertools.count()  # Empate: contador sequencial garante FIFO
+def init_download_queue() -> int:
+    """Inicializa a fila persistente e recupera itens interrompidos, retornando o total pendente."""
+    return get_queue().recover_inflight()
 
 # Dicionário para links de playlists: guarda dict com 'url', 'time' e 'msg_id'
 url_cache = {}
@@ -141,6 +146,29 @@ def get_cookies_file() -> str | None:
     default_path = os.path.join(PROJECT_ROOT, "cookies.txt")
     return default_path if os.path.isfile(default_path) else None
 
+def get_work_dir() -> str:
+    """Retorna o diretório de trabalho temporário em disco, garantindo sua existência."""
+    configured = os.getenv("WORK_DIR", "").strip()
+    if configured:
+        work_dir = configured if os.path.isabs(configured) else os.path.join(PROJECT_ROOT, configured)
+    else:
+        work_dir = os.path.join(PROJECT_ROOT, "work")
+    os.makedirs(work_dir, exist_ok=True)
+    return work_dir
+
+def cleanup_stale_work_dir() -> int:
+    """Remove subdiretórios job_* remanescentes de execuções anteriores e retorna o total removido."""
+    work_dir = get_work_dir()
+    removed = 0
+    for entry in os.scandir(work_dir):
+        if entry.is_dir() and entry.name.startswith("job_"):
+            try:
+                shutil.rmtree(entry.path)
+                removed += 1
+            except Exception as e:
+                logger.warning(f"Não foi possível remover diretório antigo '{entry.path}': {e}")
+    return removed
+
 def _normalize_url(url: str) -> str:
     """Garante que a URL tenha esquema http(s):// para links HTML do Telegram."""
     return url if url.startswith(('http://', 'https://')) else f"https://{url}"
@@ -187,145 +215,162 @@ def clean_youtube_url(url: str) -> str:
 
 def _aria2c_available() -> bool:
     """Verifica se o aria2c está disponível no PATH do sistema."""
-    import shutil
     return shutil.which('aria2c') is not None
 
-def fetch_yt_audio(url: str):
-    """Deixa o yt-dlp baixar internamente (chunks paralelos) e lê para BytesIO.
-    Usa tempfile apenas como ponte—tudo fica na RAM após a leitura."""
-    import tempfile, os, glob, urllib.request
+def _should_use_aria2c() -> bool:
+    """Ativa aria2c apenas quando explicitamente habilitado via USE_ARIA2C e presente no PATH."""
+    enabled = os.getenv("USE_ARIA2C", "").strip().lower() in ("1", "true", "yes", "on")
+    return enabled and _aria2c_available()
 
-    with tempfile.TemporaryDirectory() as tmp:
-        use_aria2c = _aria2c_available()
-        ydl_opts = {
-            'format': 'm4a/bestaudio/best',
-            'quiet': True,
-            'noplaylist': True,
-            'outtmpl': os.path.join(tmp, '%(title)s.%(ext)s'),
-        }
-        cookies_file = get_cookies_file()
-        if cookies_file:
-            ydl_opts['cookiefile'] = cookies_file
-            logger.info(f"Usando cookies de '{cookies_file}'.")
-        if use_aria2c:
-            # aria2c: 16 conexões paralelas ao CDN — mitiga throttling do YouTube
-            ydl_opts['external_downloader'] = 'aria2c'
-            ydl_opts['external_downloader_args'] = ['-x', '16', '-s', '16', '-k', '1M']
-            logger.info("Usando aria2c para download (16 conexões).")
-        else:
-            ydl_opts['concurrent_fragment_downloads'] = 4
-            logger.info("aria2c não encontrado, usando downloader interno do yt-dlp.")
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+def fetch_yt_audio(url: str, target_dir: str):
+    """Baixa o áudio diretamente para target_dir no disco, sem carregar o arquivo inteiro na RAM."""
+    use_aria2c = _should_use_aria2c()
+    ydl_opts = {
+        'format': 'm4a/bestaudio/best',
+        'quiet': True,
+        'noplaylist': True,
+        'outtmpl': os.path.join(target_dir, '%(id)s.%(ext)s'),
+    }
+    cookies_file = get_cookies_file()
+    if cookies_file:
+        ydl_opts['cookiefile'] = cookies_file
+        logger.info(f"Usando cookies de '{cookies_file}'.")
+    if use_aria2c:
+        # aria2c: 16 conexões paralelas ao CDN — opt-in via USE_ARIA2C=true
+        ydl_opts['external_downloader'] = 'aria2c'
+        ydl_opts['external_downloader_args'] = ['-x', '16', '-s', '16', '-k', '1M']
+        logger.info("Usando aria2c para download (16 conexões).")
+    else:
+        ydl_opts['concurrent_fragment_downloads'] = 4
+        logger.info("Usando downloader interno do yt-dlp (4 fragmentos concorrentes).")
 
-        video_title = info.get('title') or 'audio'
-        sanitized_title = sanitize_filename(video_title)
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        prepared_path = ydl.prepare_filename(info)
 
-        files = glob.glob(os.path.join(tmp, '*'))
+    video_title = info.get('title') or 'audio'
+    sanitized_title = sanitize_filename(video_title) or 'audio'
+
+    if prepared_path and os.path.isfile(prepared_path):
+        downloaded_path = prepared_path
+    else:
+        files = [f for f in glob.glob(os.path.join(target_dir, '*')) if os.path.isfile(f)]
         if not files:
             raise FileNotFoundError("yt-dlp não gerou nenhum arquivo.")
-        audio_path = files[0]
+        downloaded_path = files[0]
 
-        # Lê para BytesIO — a partir daqui tudo fica na RAM
-        audio_buffer = io.BytesIO()
-        with open(audio_path, 'rb') as f:
-            audio_buffer.write(f.read())
-        audio_buffer.seek(0)
-        ext = os.path.splitext(audio_path)[1] or '.m4a'
-        audio_buffer.name = f"{sanitized_title}{ext}"
+    ext = os.path.splitext(downloaded_path)[1] or '.m4a'
+    final_path = os.path.join(target_dir, f"{sanitized_title}{ext}")
+    if os.path.abspath(downloaded_path) != os.path.abspath(final_path):
+        shutil.move(downloaded_path, final_path)
 
-    # Thumbnail via urllib (arquivo pequeno, sequencial ok)
-    thumb_buffer = None
-    thumbnails = info.get('thumbnails', [])
-    if thumbnails:
-        best_thumb_url = thumbnails[-1].get('url')
-        if best_thumb_url:
-            try:
-                headers = info.get('http_headers', {})
-                thumb_req = urllib.request.Request(best_thumb_url, headers=headers)
-                with urllib.request.urlopen(thumb_req) as t_resp:
-                    raw_thumb_buffer = io.BytesIO(t_resp.read())
-                    thumb_buffer = prepare_telegram_thumb(raw_thumb_buffer)
-            except Exception as e:
-                logger.error(f"Erro ao processar thumbnail em memória: {e}")
+    return final_path, video_title, info
 
-    return audio_buffer, thumb_buffer, video_title, info
+async def fetch_telegram_thumb(info: dict) -> io.BytesIO | None:
+    """Baixa e prepara a thumbnail de forma assíncrona via httpx sem bloquear o download."""
+    thumbnails = info.get('thumbnails') or []
+    if not thumbnails:
+        return None
+    best_thumb_url = thumbnails[-1].get('url')
+    if not best_thumb_url:
+        return None
+    try:
+        headers = info.get('http_headers') or {}
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            resp = await client.get(best_thumb_url, headers=headers)
+            resp.raise_for_status()
+        return await asyncio.to_thread(prepare_telegram_thumb, io.BytesIO(resp.content))
+    except Exception as e:
+        logger.error(f"Erro ao processar thumbnail de forma assíncrona: {e}")
+        return None
     
-async def worker_download():
-    """Tarefa assíncrona que consome a fila nativamente."""
+async def _safe_edit_status(bot, chat_id: int, message_id: int, text: str, parse_mode: str | None = None) -> None:
+    """Edita a mensagem de status ignorando erro caso o texto já seja idêntico (ex.: retomada pós-reinício)."""
+    try:
+        kwargs = {"chat_id": chat_id, "message_id": message_id, "text": text}
+        if parse_mode is not None:
+            kwargs["parse_mode"] = parse_mode
+        await bot.edit_message_text(**kwargs)
+    except BadRequest as e:
+        if "message is not modified" not in str(e).lower():
+            raise
+
+async def worker_download(bot):
+    """Tarefa assíncrona que consome a fila persistente."""
     queue = get_queue()
     while True:
+        item: QueueItem | None = None
         try:
-            priority, count, item_data = await queue.get()
-            
-            url = item_data['url']
-            update = item_data['update']
-            context = item_data['context']
-            is_playlist_item = item_data['is_playlist_item']
-            user_message_id = item_data.get('user_message_id')
-            query_message_id = item_data.get('query_message_id')
-            
-            await _process_download(url, update, context, is_playlist_item, user_message_id, query_message_id)
-            
+            item = await queue.get()
+            await _process_download(bot, item)
         except Exception as e:
-            logger.error(f"Erro no worker: {e}")
+            logger.exception(f"Erro no worker: {e}")
         finally:
-            queue.task_done()
+            if item is not None and item.id is not None:
+                try:
+                    await queue.complete(item.id)
+                except Exception as e:
+                    logger.exception(f"Erro ao remover item {item.id} da fila persistente: {e}")
 
-async def _process_download(url: str, update: Update, context: ContextTypes.DEFAULT_TYPE, is_playlist_item=False, user_message_id=None, query_message_id=None):
-    # Processamento 100% em memória usando io.BytesIO via hooks NATIVOS
-    chat_id = update.effective_chat.id
-    status_message = None
+async def _process_download(bot, item: QueueItem):
+    # Processamento em disco usando diretório de trabalho temporário por job
+    chat_id = item.chat_id
+    url = item.url
+    status_message_id: int | None = item.status_msg_id
+    job_dir = tempfile.mkdtemp(prefix="job_", dir=get_work_dir())
 
     try:
-        if query_message_id:
-             status_message = type('Object', (), {'message_id': query_message_id})()
-        elif not is_playlist_item:
+        if status_message_id is None and not item.is_playlist_item:
             try:
-                status_message = await context.bot.send_message(chat_id=chat_id, text="⏳ Xo vê aqui...")
-            except:
+                sent = await bot.send_message(chat_id=chat_id, text="⏳ Xo vê aqui...")
+                status_message_id = sent.message_id
+            except Exception:
                 pass
 
-        if status_message:
-            await context.bot.edit_message_text(chat_id=chat_id, message_id=status_message.message_id, text=f"📥 Blz, baixando aqui...")
+        if status_message_id is not None:
+            await _safe_edit_status(bot, chat_id, status_message_id, "📥 Blz, baixando aqui...")
 
         # Envia o fetch pesado pro background (timeout de 5 minutos)
         try:
-            audio_buffer, thumb_buffer, video_title, info = await asyncio.wait_for(
-                asyncio.to_thread(fetch_yt_audio, url),
+            audio_path, video_title, info = await asyncio.wait_for(
+                asyncio.to_thread(fetch_yt_audio, url, job_dir),
                 timeout=300
             )
         except asyncio.TimeoutError:
-            if status_message:
-                await context.bot.edit_message_text(chat_id=chat_id, message_id=status_message.message_id, text="❌ Demorou demais, desisti k")
+            if status_message_id is not None:
+                await _safe_edit_status(bot, chat_id, status_message_id, "❌ Demorou demais, desisti k")
             return
         except Exception as e:
             logger.exception(f"Erro ao baixar áudio de {url}: {e}")
-            if status_message:
-                await context.bot.edit_message_text(
-                    chat_id=chat_id,
-                    message_id=status_message.message_id,
-                    text=format_download_error(e, url),
-                    parse_mode='HTML'
+            if status_message_id is not None:
+                await _safe_edit_status(
+                    bot,
+                    chat_id,
+                    status_message_id,
+                    format_download_error(e, url),
+                    parse_mode='HTML',
                 )
             return
 
-        audio_size = audio_buffer.getbuffer().nbytes
+        audio_size = os.path.getsize(audio_path)
         if audio_size > MAX_TELEGRAM_AUDIO_BYTES:
             logger.warning(f"Áudio grande demais ({audio_size} bytes > {MAX_TELEGRAM_AUDIO_BYTES} bytes) para {url}")
-            if status_message:
-                await context.bot.edit_message_text(
-                    chat_id=chat_id,
-                    message_id=status_message.message_id,
-                    text=format_download_error(AudioTooLargeError(f"{audio_size} bytes"), url),
-                    parse_mode='HTML'
+            if status_message_id is not None:
+                await _safe_edit_status(
+                    bot,
+                    chat_id,
+                    status_message_id,
+                    format_download_error(AudioTooLargeError(f"{audio_size} bytes"), url),
+                    parse_mode='HTML',
                 )
             return
 
-        if status_message:
-            await context.bot.edit_message_text(chat_id=chat_id, message_id=status_message.message_id, text=f"📦 {video_title}\n🚀 To mandando aqui...")
+        if status_message_id is not None:
+            await _safe_edit_status(bot, chat_id, status_message_id, f"📦 {video_title}\n🚀 To mandando aqui...")
 
-        # 4. Envio do Áudio
+        thumb_buffer = await fetch_telegram_thumb(info)
+
+        # 4. Envio do Áudio direto do disco (sem carregar arquivo inteiro na RAM)
         uploader = info.get('uploader') or info.get('channel') or 'Desconhecido'
         raw_duration = info.get('duration')
         duration = int(raw_duration) if raw_duration is not None else None
@@ -334,40 +379,46 @@ async def _process_download(url: str, update: Update, context: ContextTypes.DEFA
         escaped_url = html.escape(_normalize_url(url), quote=True)
         caption_text = f"<b>🎧 {safe_title}</b>\n👤 <code>{safe_uploader}</code>\n\n🔗 <a href='{escaped_url}'>Link Original</a>"
 
-        await context.bot.send_audio(
-            chat_id=chat_id,
-            audio=audio_buffer,
-            caption=caption_text,
-            parse_mode='HTML',
-            title=video_title,
-            performer=uploader,
-            duration=duration,
-            thumbnail=thumb_buffer,
-            read_timeout=180,
-            write_timeout=180,
-            connect_timeout=180
-        )
+        with open(audio_path, "rb") as audio_file:
+            await bot.send_audio(
+                chat_id=chat_id,
+                audio=audio_file,
+                filename=os.path.basename(audio_path),
+                caption=caption_text,
+                parse_mode='HTML',
+                title=video_title,
+                performer=uploader,
+                duration=duration,
+                thumbnail=thumb_buffer,
+                read_timeout=180,
+                write_timeout=180,
+                connect_timeout=180
+            )
 
-        if status_message:
-            await context.bot.delete_message(chat_id=chat_id, message_id=status_message.message_id)
+        if status_message_id is not None:
+            await bot.delete_message(chat_id=chat_id, message_id=status_message_id)
 
     except Exception as e:
         logger.exception(f"Erro crítico assíncrono em {url}: {e}")
-        if status_message:
+        if status_message_id is not None:
             try:
-                await context.bot.edit_message_text(
-                    chat_id=chat_id,
-                    message_id=status_message.message_id,
-                    text=format_download_error(e, url),
-                    parse_mode='HTML'
+                await _safe_edit_status(
+                    bot,
+                    chat_id,
+                    status_message_id,
+                    format_download_error(e, url),
+                    parse_mode='HTML',
                 )
             except Exception:
                 pass
 
     finally:
-        if user_message_id:
-            try: await context.bot.delete_message(chat_id=chat_id, message_id=user_message_id)
-            except: pass
+        if item.user_message_id:
+            try:
+                await bot.delete_message(chat_id=chat_id, message_id=item.user_message_id)
+            except Exception:
+                pass
+        shutil.rmtree(job_dir, ignore_errors=True)
 
 # --- O RESTO DO CÓDIGO (START, HANDLE_MESSAGE, BUTTON_CALLBACK, MAIN) MANTIDO IGUAL ---
 
@@ -389,15 +440,17 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         else:
             # É vídeo normal
             url_limpa = clean_youtube_url(message_text)
-            queue = get_queue()
-            await queue.put((1, next(queue_counter), {
-                'url': url_limpa,
-                'update': update,
-                'context': context,
-                'is_playlist_item': False,
-                'user_message_id': update.message.message_id,
-                'query_message_id': None
-            }))
+            chat_id = update.effective_chat.id
+            user_id = update.effective_user.id if update.effective_user else chat_id
+            await get_queue().enqueue(QueueItem(
+                chat_id=chat_id,
+                user_id=user_id,
+                url=url_limpa,
+                priority=1,
+                is_playlist_item=False,
+                user_message_id=update.message.message_id,
+                status_msg_id=None,
+            ))
 
 def fetch_yt_playlist(url: str):
     ydl_opts = {'extract_flat': 'in_playlist', 'quiet': True, 'noplaylist': False}
@@ -424,23 +477,9 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await context.bot.send_message(chat_id=query.from_user.id, text="❌ O link expirou, tenta mandar de novo pra ver se vai k")
         return
 
-    # Se query.message é None, o clique veio do modo Inline
-    if query.message:
-        chat_obj = query.message.chat
-        msg_obj = query.message
-        target_chat_id = query.message.chat_id
-    else:
-        # No modo inline, manda pro privado do usuário que clicou
-        chat_obj = query.from_user 
-        msg_obj = None
-        target_chat_id = query.from_user.id
-
-    # Criamos o objeto fake_update adaptado
-    fake_update = type('FakeUpdate', (object,), {
-        'effective_chat': chat_obj, 
-        'message': msg_obj,
-        'effective_user': query.from_user
-    })()
+    # Se query.message é None, o clique veio do modo Inline (manda pro privado de quem clicou)
+    target_chat_id = query.message.chat_id if query.message else query.from_user.id
+    user_id = query.from_user.id
 
     if action == 'single':
         query_msg_id = None
@@ -452,15 +491,15 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             query_msg_id = msg.message_id
         
         url_limpa = clean_youtube_url(url)
-        queue = get_queue()
-        await queue.put((1, next(queue_counter), {
-            'url': url_limpa,
-            'update': fake_update,
-            'context': context,
-            'is_playlist_item': False,
-            'user_message_id': url_data.get('msg_id'),
-            'query_message_id': query_msg_id
-        }))
+        await get_queue().enqueue(QueueItem(
+            chat_id=target_chat_id,
+            user_id=user_id,
+            url=url_limpa,
+            priority=1,
+            is_playlist_item=False,
+            user_message_id=url_data.get('msg_id'),
+            status_msg_id=query_msg_id,
+        ))
     
     elif action == 'playlist':
         if query.message:
@@ -476,24 +515,25 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         try:
             entries = await asyncio.to_thread(fetch_yt_playlist, url)
             if entries:
-                queue = get_queue()
-                for entry in entries:
-                    video_url = entry.get('url')
-                    if video_url:
-                        # Adiciona na fila de playlist com prioridade 2
-                        await queue.put((2, next(queue_counter), {
-                            'url': video_url,
-                            'update': fake_update,
-                            'context': context,
-                            'is_playlist_item': True,
-                            'user_message_id': None,
-                            'query_message_id': None
-                        }))
+                items = [
+                    QueueItem(
+                        chat_id=target_chat_id,
+                        user_id=user_id,
+                        url=video_url,
+                        priority=2,
+                        is_playlist_item=True,
+                        user_message_id=None,
+                        status_msg_id=None,
+                    )
+                    for entry in entries
+                    if (video_url := entry.get('url'))
+                ]
+                await get_queue().enqueue_many(items)
                 
                 if query.message:
-                    await query.edit_message_text(text=f"📥 {len(entries)} músicas entraram na fila. Vai indo de pouquin")
+                    await query.edit_message_text(text=f"📥 {len(items)} músicas entraram na fila. Vai indo de pouquin")
                 else:
-                    await context.bot.send_message(chat_id=target_chat_id, text=f"📥 {len(entries)} músicas prontas para baixar. Vai indo de pouquin")
+                    await context.bot.send_message(chat_id=target_chat_id, text=f"📥 {len(items)} músicas prontas para baixar. Vai indo de pouquin")
             else:
                 await context.bot.send_message(chat_id=target_chat_id, text="Tem pora ninhuma nessa playlist k")
         except Exception as e:

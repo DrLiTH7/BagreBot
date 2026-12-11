@@ -23,3 +23,11 @@ cookies.txt
 dist/
 build/
 *.egg-info/
+
+# Banco de dados local (fila persistente)
+*.db
+*.db-wal
+*.db-shm
+
+# Diretório de trabalho temporário
+work/
