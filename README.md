@@ -70,6 +70,15 @@ Para que o seu bot nunca morra se você fechar o terminal SSH, e reinicie sozinh
    ```
 Pronto! Você pode ver os logs ao vivo a qualquer momento digitando: `sudo journalctl -u bagre_bot -f`.
 
+## 🔄 Como Atualizar o yt-dlp
+
+O YouTube altera constantemente seu código e proteções internas, o que pode causar lentidão ou falhas nos downloads com o tempo. Para atualizar o `yt-dlp` da `venv` para a versão mais recente com facilidade:
+
+- **No Windows:** Dê dois cliques no arquivo **`run\windows\atualizar_ytdlp.bat`** (ou `atualizar_ytdl.bat`).
+- **No Linux:** Execute `bash run/linux/atualizar_ytdlp.sh`.
+
+O script verifica a versão atual, baixa e instala a build mais recente via PyPI e exibe a nova versão configurada no ambiente virtual.
+
 ## ⚠️ Guia FFmpeg
 O conversor subjacente `yt-dlp` necessita do **FFmpeg** para extrair e processar os áudios corretamente.
 
