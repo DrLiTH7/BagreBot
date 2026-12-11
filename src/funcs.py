@@ -1,5 +1,6 @@
 import os
 import re
+import html
 import logging
 import json
 import yt_dlp
@@ -244,7 +245,14 @@ async def _process_download(url: str, update: Update, context: ContextTypes.DEFA
             return
         except Exception as e:
             if status_message:
-                await context.bot.edit_message_text(chat_id=chat_id, message_id=status_message.message_id, text="❌ Deu erro aqui k, acho que isso ta bloqueado")
+                safe_url = url if url.startswith(('http://', 'https://')) else f"https://{url}"
+                escaped_url = html.escape(safe_url, quote=True)
+                await context.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=status_message.message_id,
+                    text=f'❌ Deu erro aqui k, acho que <a href="{escaped_url}">isso</a> ta bloqueado',
+                    parse_mode='HTML'
+                )
             return
 
         if status_message:
