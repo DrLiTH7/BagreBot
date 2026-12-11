@@ -45,7 +45,7 @@ echo -e "${GREEN}[OK] Venv ativada.${NC}\n"
 
 echo -e "[4/4] Instalando pacotes do Python (requirements.txt)..."
 python3 -m pip install --upgrade pip >/dev/null 2>&1
-pip install -r requirements.txt
+pip install -r requirements.txt -r requirements-ytdlp.txt
 pip install imghdr  # Instalando imghdr separadamente como workaround para Python 3.13+
 if [ $? -ne 0 ]; then
     echo -e "${RED}[ERRO] Problema ao baixar pacotes. Verifique sua conexao de rede!${NC}"

@@ -122,6 +122,58 @@ def sanitize_filename(name: str) -> str:
 def is_youtube_url(url: str) -> bool:
     return bool(re.match(r'^(https?://)?(www\.)?(youtube\.com|youtu\.be)/.+$', url))
 
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MAX_TELEGRAM_AUDIO_BYTES = 50 * 1024 * 1024  # Limite da Bot API em nuvem (50 MB)
+
+class AudioTooLargeError(Exception):
+    """Erro levantado quando o áudio excede o limite de envio do Telegram."""
+
+def get_cookies_file() -> str | None:
+    """Retorna o caminho de um arquivo cookies.txt válido, se configurado ou presente na raiz."""
+    configured = os.getenv("YTDLP_COOKIES_FILE", "").strip()
+    if configured:
+        candidate = configured if os.path.isabs(configured) else os.path.join(PROJECT_ROOT, configured)
+        if os.path.isfile(candidate):
+            return candidate
+        logger.warning(f"Arquivo de cookies configurado em YTDLP_COOKIES_FILE não encontrado: '{candidate}'.")
+        return None
+
+    default_path = os.path.join(PROJECT_ROOT, "cookies.txt")
+    return default_path if os.path.isfile(default_path) else None
+
+def _normalize_url(url: str) -> str:
+    """Garante que a URL tenha esquema http(s):// para links HTML do Telegram."""
+    return url if url.startswith(('http://', 'https://')) else f"https://{url}"
+
+def _format_error_link(url: str, label: str = "isso") -> str:
+    """Formata um link HTML seguro para mensagens de erro no Telegram."""
+    escaped_url = html.escape(_normalize_url(url), quote=True)
+    return f'<a href="{escaped_url}">{html.escape(label)}</a>'
+
+_ERROR_PATTERNS = (
+    (("entity too large", "file is too big", "413"), "arquivo", "grande demais"),
+    (("private video",), "isso", "acho que {link} é vídeo privado"),
+    (("sign in to confirm your age", "age-restricted", "age restricted"), "isso", "acho que {link} tem restrição de idade"),
+    (("not available in your country", "not made this video available in your country", "geo-restricted", "geo restricted"), "isso", "acho que {link} ta indisponível na região"),
+    (("members-only", "join this channel"), "isso", "acho que {link} é só pra membros"),
+    (("live event will begin", "premieres in", "is live"), "isso", "{link} ainda é live/estreia"),
+    (("video unavailable", "this video has been removed", "copyright claim", "account associated with this video has been terminated"), "isso", "acho que {link} ta indisponível ou foi removido"),
+)
+
+def format_download_error(exc: Exception, url: str) -> str:
+    """Mapeia exceções de download/envio para mensagens amigáveis em HTML com link do vídeo."""
+    if isinstance(exc, AudioTooLargeError):
+        return f'❌ Deu erro aqui k, {_format_error_link(url, "arquivo")} grande demais'
+
+    msg = str(exc).lower()
+    for keywords, label, template in _ERROR_PATTERNS:
+        if any(kw in msg for kw in keywords):
+            link = _format_error_link(url, label)
+            body = template.format(link=link) if "{link}" in template else f"{link} {template}"
+            return f"❌ Deu erro aqui k, {body}"
+
+    return f'❌ Deu erro aqui k, acho que {_format_error_link(url, "isso")} ta bloqueado'
+
 # --- FUNÇÃO DE DOWNLOAD ---
 
 def clean_youtube_url(url: str) -> str:
@@ -151,6 +203,10 @@ def fetch_yt_audio(url: str):
             'noplaylist': True,
             'outtmpl': os.path.join(tmp, '%(title)s.%(ext)s'),
         }
+        cookies_file = get_cookies_file()
+        if cookies_file:
+            ydl_opts['cookiefile'] = cookies_file
+            logger.info(f"Usando cookies de '{cookies_file}'.")
         if use_aria2c:
             # aria2c: 16 conexões paralelas ao CDN — mitiga throttling do YouTube
             ydl_opts['external_downloader'] = 'aria2c'
@@ -162,7 +218,7 @@ def fetch_yt_audio(url: str):
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
 
-        video_title = info.get('title', 'audio')
+        video_title = info.get('title') or 'audio'
         sanitized_title = sanitize_filename(video_title)
 
         files = glob.glob(os.path.join(tmp, '*'))
@@ -244,13 +300,24 @@ async def _process_download(url: str, update: Update, context: ContextTypes.DEFA
                 await context.bot.edit_message_text(chat_id=chat_id, message_id=status_message.message_id, text="❌ Demorou demais, desisti k")
             return
         except Exception as e:
+            logger.exception(f"Erro ao baixar áudio de {url}: {e}")
             if status_message:
-                safe_url = url if url.startswith(('http://', 'https://')) else f"https://{url}"
-                escaped_url = html.escape(safe_url, quote=True)
                 await context.bot.edit_message_text(
                     chat_id=chat_id,
                     message_id=status_message.message_id,
-                    text=f'❌ Deu erro aqui k, acho que <a href="{escaped_url}">isso</a> ta bloqueado',
+                    text=format_download_error(e, url),
+                    parse_mode='HTML'
+                )
+            return
+
+        audio_size = audio_buffer.getbuffer().nbytes
+        if audio_size > MAX_TELEGRAM_AUDIO_BYTES:
+            logger.warning(f"Áudio grande demais ({audio_size} bytes > {MAX_TELEGRAM_AUDIO_BYTES} bytes) para {url}")
+            if status_message:
+                await context.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=status_message.message_id,
+                    text=format_download_error(AudioTooLargeError(f"{audio_size} bytes"), url),
                     parse_mode='HTML'
                 )
             return
@@ -259,7 +326,13 @@ async def _process_download(url: str, update: Update, context: ContextTypes.DEFA
             await context.bot.edit_message_text(chat_id=chat_id, message_id=status_message.message_id, text=f"📦 {video_title}\n🚀 To mandando aqui...")
 
         # 4. Envio do Áudio
-        caption_text = f"<b>🎧 {video_title}</b>\n👤 <code>{info.get('uploader')}</code>\n\n🔗 <a href='{url}'>Link Original</a>"
+        uploader = info.get('uploader') or info.get('channel') or 'Desconhecido'
+        raw_duration = info.get('duration')
+        duration = int(raw_duration) if raw_duration is not None else None
+        safe_title = html.escape(video_title)
+        safe_uploader = html.escape(uploader)
+        escaped_url = html.escape(_normalize_url(url), quote=True)
+        caption_text = f"<b>🎧 {safe_title}</b>\n👤 <code>{safe_uploader}</code>\n\n🔗 <a href='{escaped_url}'>Link Original</a>"
 
         await context.bot.send_audio(
             chat_id=chat_id,
@@ -267,8 +340,8 @@ async def _process_download(url: str, update: Update, context: ContextTypes.DEFA
             caption=caption_text,
             parse_mode='HTML',
             title=video_title,
-            performer=info.get('uploader'),
-            duration=int(info.get('duration', 0)),
+            performer=uploader,
+            duration=duration,
             thumbnail=thumb_buffer,
             read_timeout=180,
             write_timeout=180,
@@ -279,7 +352,17 @@ async def _process_download(url: str, update: Update, context: ContextTypes.DEFA
             await context.bot.delete_message(chat_id=chat_id, message_id=status_message.message_id)
 
     except Exception as e:
-        logger.error(f"Erro crítico assíncrono: {e}")
+        logger.exception(f"Erro crítico assíncrono em {url}: {e}")
+        if status_message:
+            try:
+                await context.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=status_message.message_id,
+                    text=format_download_error(e, url),
+                    parse_mode='HTML'
+                )
+            except Exception:
+                pass
 
     finally:
         if user_message_id:
@@ -317,7 +400,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             }))
 
 def fetch_yt_playlist(url: str):
-    with yt_dlp.YoutubeDL({'extract_flat': 'in_playlist', 'quiet': True, 'noplaylist': False}) as ydl:
+    ydl_opts = {'extract_flat': 'in_playlist', 'quiet': True, 'noplaylist': False}
+    cookies_file = get_cookies_file()
+    if cookies_file:
+        ydl_opts['cookiefile'] = cookies_file
+        logger.info(f"Usando cookies de '{cookies_file}'.")
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=False)
         return info.get('entries', [])
 

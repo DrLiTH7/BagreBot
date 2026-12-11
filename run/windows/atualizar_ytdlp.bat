@@ -24,7 +24,7 @@ echo [1/2] Verificando versao atual do yt-dlp...
 echo.
 
 echo [2/2] Atualizando yt-dlp para a versao mais recente via pip...
-"venv\Scripts\python.exe" -m pip install --upgrade yt-dlp
+"venv\Scripts\python.exe" -m pip install --upgrade -r requirements-ytdlp.txt
 if %errorlevel% neq 0 (
     color 0C
     echo.

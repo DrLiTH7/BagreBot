@@ -36,9 +36,9 @@ fi
 echo ""
 echo -e "[2/2] Atualizando yt-dlp para a versao mais recente via pip..."
 if [ -f "venv/bin/python" ]; then
-    venv/bin/python -m pip install --upgrade yt-dlp
+    venv/bin/python -m pip install --upgrade -r requirements-ytdlp.txt
 else
-    pip install --upgrade yt-dlp
+    pip install --upgrade -r requirements-ytdlp.txt
 fi
 
 if [ $? -ne 0 ]; then

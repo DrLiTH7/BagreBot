@@ -46,7 +46,7 @@ source venv/bin/activate
 
 echo "[INFO] Atualizando PIP e instalando /requirements.txt..."
 python3 -m pip install --upgrade pip > /dev/null 2>&1
-pip install -r requirements.txt
+pip install -r requirements.txt -r requirements-ytdlp.txt
 
 if [ $? -ne 0 ]; then
     echo -e "\e[31m[ERRO]\e[0m Houve um problema ao baixar as dependencias PIP no requiments.txt."

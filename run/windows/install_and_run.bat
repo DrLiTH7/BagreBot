@@ -71,7 +71,7 @@ call venv\Scripts\activate.bat
 echo.
 echo [3/4] Checando dependencias do sistema ^(requirements.txt^)...
 python -m pip install --upgrade pip >nul 2>&1
-pip install -r requirements.txt
+pip install -r requirements.txt -r requirements-ytdlp.txt
 if %errorlevel% neq 0 (
     color 0C
     echo [ERRO] Problema ao baixar pacotes. Verifique sua conexao de rede!

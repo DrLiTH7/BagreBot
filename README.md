@@ -72,12 +72,25 @@ Pronto! Você pode ver os logs ao vivo a qualquer momento digitando: `sudo journ
 
 ## 🔄 Como Atualizar o yt-dlp
 
-O YouTube altera constantemente seu código e proteções internas, o que pode causar lentidão ou falhas nos downloads com o tempo. Para atualizar o `yt-dlp` da `venv` para a versão mais recente com facilidade:
+O YouTube altera constantemente seu código e proteções internas, o que pode causar lentidão ou falhas nos downloads com o tempo. A versão mínima do `yt-dlp` fica isolada em `requirements-ytdlp.txt`, separada das demais dependências de `requirements.txt`. Para atualizar o `yt-dlp` da `venv` para a versão mais recente com facilidade:
 
 - **No Windows:** Dê dois cliques no arquivo **`run\windows\atualizar_ytdlp.bat`** (ou `atualizar_ytdl.bat`).
 - **No Linux:** Execute `bash run/linux/atualizar_ytdlp.sh`.
 
-O script verifica a versão atual, baixa e instala a build mais recente via PyPI e exibe a nova versão configurada no ambiente virtual.
+O script verifica a versão atual, baixa e instala a build mais recente via PyPI respeitando `requirements-ytdlp.txt` e exibe a nova versão configurada no ambiente virtual.
+
+## 🧩 Dicas para Evitar Bloqueios do YouTube (Deno e Cookies)
+
+1. **Runtime JavaScript (Deno):** Versões modernas do `yt-dlp` podem usar o **Deno** para resolver desafios JS de alguns formatos do YouTube.
+   - **Windows:**
+     ```cmd
+     winget install DenoLand.Deno
+     ```
+   - **Linux:**
+     ```bash
+     curl -fsSL https://deno.land/install.sh | sh
+     ```
+2. **Cookies opcionais (`cookies.txt`):** Para vídeos com restrição de idade, login ou bloqueios pontuais de IP, você pode exportar os cookies do YouTube no formato Netscape para um arquivo `cookies.txt` na raiz do projeto (ou definir `YTDLP_COOKIES_FILE` no `.env`). O arquivo `cookies.txt` já é ignorado pelo `.gitignore` para não expor sua conta.
 
 ## ⚠️ Guia FFmpeg
 O conversor subjacente `yt-dlp` necessita do **FFmpeg** para extrair e processar os áudios corretamente.
